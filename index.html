@@ -309,9 +309,17 @@ window.B2 = {
     if (linked) return; linked = true; showPad(true); center(); clearInterval(timer); timer = setInterval(tick, 33);
     try { navigator.wakeLock && navigator.wakeLock.request('screen').catch(() => { }); } catch (e) { }
   }
+  // iPhone 沒有網頁震動功能：iOS 18 起，切換「開關」型核取方塊時系統會給一下觸感回饋，借它來做震動
+  // （Android 用 navigator.vibrate，由電腦端送來的震動訊息處理）
+  let hapL = null, hapT = 0;
+  function haptic() {
+    if (navigator.vibrate) return; const now = Date.now(); if (now - hapT < 50) return; hapT = now;
+    if (!hapL) { hapL = document.createElement('label'); hapL.style.cssText = 'position:fixed;left:-99px;top:0;width:1px;height:1px;overflow:hidden;opacity:0'; const i = document.createElement('input'); i.type = 'checkbox'; i.setAttribute('switch', ''); hapL.appendChild(i); document.body.appendChild(hapL); }
+    try { hapL.click(); } catch (e) { }
+  }
   function onData(d) {
     if (!d) return; link();
-    if (d.t === 'v') { if (navigator.vibrate) navigator.vibrate(d.ms); }
+    if (d.t === 'v') { if (navigator.vibrate) navigator.vibrate(d.ms); else if (d.ms >= 80) haptic(); }   // iPhone：被打到、爆炸時也試著回饋（不是手指觸發的，系統可能不理會）
     else if (d.t === 'h') {
       if (d.s) $('#cSv').textContent = (+d.s).toFixed(1);
       $('#cW').textContent = d.w; $('#cA').textContent = (d.r ? '換彈中' : d.m === '' ? d.a : d.a + ' / ' + d.m); $('#cHp i').style.width = d.hp + '%';
@@ -350,7 +358,7 @@ window.B2 = {
     setTimeout(() => { if (!linked) msg('連不上電腦。請確認：① 電腦上的 QR Code 畫面還開著、沒有重新整理 ② 手機和電腦都能上網。然後重新掃描 QR Code。'); }, 15000);
   };
   const on = (sel, f) => { const e = $(sel); for (const ev of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) e.addEventListener(ev, x => { x.preventDefault(); f(x, ev, e); }, { passive: false }); };
-  on('#cFire', (x, ev, e) => { st.f = x.targetTouches.length ? 1 : 0; e.classList.toggle('act', !!st.f); });
+  on('#cFire', (x, ev, e) => { const was = st.f; st.f = x.targetTouches.length ? 1 : 0; e.classList.toggle('act', !!st.f); if (st.f && !was) haptic(); });   // 按下射擊的那一刻：iPhone 觸感回饋
   on('#cStick', (x, ev, e) => {
     const t = x.targetTouches[0], k = $('#cKnob'); if (!t) { st.mx = st.my = 0; k.style.transform = ''; return; }
     const r = e.getBoundingClientRect(), R = r.width / 2; let dx = t.clientX - r.left - R, dy = t.clientY - r.top - R; const l = Math.hypot(dx, dy);
