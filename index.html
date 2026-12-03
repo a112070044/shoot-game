@@ -298,15 +298,18 @@ window.B2 = {
   let relay = null, linked = false, heard = 0, p2pHeard = 0, nTick = 0;
   const p2p = () => conn && conn.open && Date.now() - p2pHeard < 4000;
   const send = d => { if (p2p()) conn.send(d); else if (relay) relay.pub(topC, JSON.stringify(d)); };
-  function tick() {     // 直連每秒約 30 次；走中繼時減半，避免被公用中繼站限速
+  // 直連每秒約 60 次；走中繼時每秒約 20 次（避免被公用中繼站限速）。now＝按鈕狀態改變，不等下一拍立刻送
+  function tick(now) {
     st.y = (acc - a0) * DEG; st.p = (beta - b0) * DEG; st.dx = dragY; st.dp = dragP; nTick++;
     const d = Object.assign({ t: 's' }, st);
-    if (p2p()) conn.send(d); else if (relay && nTick % 2 === 0) relay.pub(topC, JSON.stringify(d));
+    if (p2p()) conn.send(d); else if (relay && (now === true || nTick % 3 === 0)) relay.pub(topC, JSON.stringify(d));
   }
+  let rtt = 0; const showNet = () => { $('#cNet').textContent = (p2p() ? '直連' : '中繼') + (rtt ? ' ' + Math.round(rtt) + 'ms' : ''); };
+  setInterval(() => { if (linked) send({ t: 'pg', ts: performance.now() }); }, 1000);      // 每秒量一次來回延遲，顯示在左上角
   function showPad(on) { $('#cJoin').style.display = on ? 'none' : 'flex'; $('#cPad').style.display = on ? 'flex' : 'none'; }
   function link() {
-    heard = Date.now(); $('#cNet').textContent = p2p() ? '直連' : '中繼';
-    if (linked) return; linked = true; showPad(true); center(); clearInterval(timer); timer = setInterval(tick, 33);
+    heard = Date.now(); showNet();
+    if (linked) return; linked = true; showPad(true); center(); clearInterval(timer); timer = setInterval(tick, 16);
     try { navigator.wakeLock && navigator.wakeLock.request('screen').catch(() => { }); } catch (e) { }
   }
   // iPhone 沒有網頁震動功能：iOS 18 起，切換「開關」型核取方塊時系統會給一下觸感回饋，借它來做震動
@@ -319,6 +322,7 @@ window.B2 = {
   }
   function onData(d) {
     if (!d) return; link();
+    if (d.t === 'po') { const r = performance.now() - d.ts; rtt = rtt ? rtt * .6 + r * .4 : r; showNet(); return; }
     if (d.t === 'v') { if (navigator.vibrate) navigator.vibrate(d.ms); else if (d.ms >= 80) haptic(); }   // iPhone：被打到、爆炸時也試著回饋（不是手指觸發的，系統可能不理會）
     else if (d.t === 'h') {
       if (d.s) $('#cSv').textContent = (+d.s).toFixed(1);
@@ -358,9 +362,9 @@ window.B2 = {
     setTimeout(() => { if (!linked) msg('連不上電腦。請確認：① 電腦上的 QR Code 畫面還開著、沒有重新整理 ② 手機和電腦都能上網。然後重新掃描 QR Code。'); }, 15000);
   };
   const on = (sel, f) => { const e = $(sel); for (const ev of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) e.addEventListener(ev, x => { x.preventDefault(); f(x, ev, e); }, { passive: false }); };
-  on('#cFire', (x, ev, e) => { const was = st.f; st.f = x.targetTouches.length ? 1 : 0; e.classList.toggle('act', !!st.f); if (st.f && !was) haptic(); });   // 按下射擊的那一刻：iPhone 觸感回饋
+  on('#cFire', (x, ev, e) => { const was = st.f; st.f = x.targetTouches.length ? 1 : 0; e.classList.toggle('act', !!st.f); if (st.f !== was) { if (st.f) haptic(); if (linked) tick(true); } });   // 按下射擊的那一刻：iPhone 觸感回饋
   on('#cStick', (x, ev, e) => {
-    const t = x.targetTouches[0], k = $('#cKnob'); if (!t) { st.mx = st.my = 0; k.style.transform = ''; return; }
+    const t = x.targetTouches[0], k = $('#cKnob'); if (!t) { st.mx = st.my = 0; k.style.transform = ''; if (linked) tick(true); return; }
     const r = e.getBoundingClientRect(), R = r.width / 2; let dx = t.clientX - r.left - R, dy = t.clientY - r.top - R; const l = Math.hypot(dx, dy);
     if (l > R) { dx *= R / l; dy *= R / l; } st.mx = dx / R; st.my = dy / R; k.style.transform = 'translate(' + dx * .6 + 'px,' + dy * .6 + 'px)';
   });
@@ -369,7 +373,7 @@ window.B2 = {
   $('#cSwipe').addEventListener('touchmove', x => { x.preventDefault(); const t = x.targetTouches[0]; if (!t || !sw) return; dragY -= (t.clientX - sw.x) * .007; dragP -= (t.clientY - sw.y) * .005; sw = { x: t.clientX, y: t.clientY }; }, { passive: false });
   el.querySelectorAll('.cb').forEach(b => b.addEventListener('touchstart', x => {
     x.preventDefault(); const k = b.dataset.k;
-    if (k === 'ads') { st.a ^= 1; b.classList.toggle('act', !!st.a); } else if (k === 'center') center();
+    if (k === 'ads') { st.a ^= 1; b.classList.toggle('act', !!st.a); if (linked) tick(true); } else if (k === 'center') center();
     else if (k === 's-' || k === 's+') send({ t: 'e', k: 'sens', d: k === 's+' ? .1 : -.1 }); else send({ t: 'e', k });      // 包含暫停（pause）
   }, { passive: false }));
   $('#cStart').onclick = () => { center(); send({ t: 'e', k: 'start' }); };
@@ -2519,7 +2523,8 @@ function onRemote(d) {
     remote.y = +d.y || 0; remote.p = +d.p || 0; remote.dx = +d.dx || 0; remote.dp = +d.dp || 0;
     if (d.c !== remote.c) { remote.c = d.c; remote.ly = remote.y; remote.lp = remote.p; remote.ldx = remote.dx; remote.ldp = remote.dp; }
     if (remote.on && state === 'play') { input.mx = clamp(+d.mx || 0, -1, 1); input.my = clamp(+d.my || 0, -1, 1); input.fire = !!d.f; input.ads = !!d.a; }
-  } else if (d.t === 'e') {
+  } else if (d.t === 'pg') { remoteSend({ t: 'po', ts: d.ts }); }
+  else if (d.t === 'e') {
     if (d.k === 'start') { if (state === 'paused') resumeGame(); else if (state !== 'play' && state !== 'perk') begin('remote'); }
     else if (d.k === 'pause') { state === 'play' ? pauseGame() : resumeGame(); }
     else if (d.k === 'perk') pickPerk(d.i | 0);
@@ -2702,8 +2707,9 @@ function updatePlayer(dt) {
   const fovK = Math.tan(camera.fov * Math.PI / 360) / Math.tan(baseFov * Math.PI / 360), sens = (IS_TOUCH ? .0042 : .0044) * fovK * sensMul;
   if (!Number.isFinite(lookDX) || !Number.isFinite(lookDY)) lookDX = lookDY = 0;   // 任何壞掉的觸控數值都不能讓視角變成 NaN（整個畫面會黑掉）
   if (remote.on) {
+    // 平滑：直連時資料又密又準，可以很輕（準星更跟手）；走中繼時資料較稀疏，平滑重一點避免準星一跳一跳
     // 指向式瞄準：螢幕在正前方，所以手機指到哪、準星就到哪；準星靠近畫面邊緣時視角自動往那邊轉。
-    const G = 3.6 * sensMul, k = 1 - Math.exp(-dt * 18), f = 1 - ads, tanV = Math.tan(camera.fov * Math.PI / 360), tanH = tanV * camera.aspect;
+    const G = 3.6 * sensMul, k = 1 - Math.exp(-dt * (p2pOpen() ? 34 : 20)), f = 1 - ads, tanV = Math.tan(camera.fov * Math.PI / 360), tanH = tanV * camera.aspect;
     const dgy = remote.y - remote.ly, dgp = remote.p - remote.lp, ddx = remote.dx - remote.ldx, ddp = remote.dp - remote.ldp;
     remote.ly = remote.y; remote.lp = remote.p; remote.ldx = remote.dx; remote.ldp = remote.dp;
     remote.u += (clamp(-remote.y * G, -1, 1) - remote.u) * k; remote.v += (clamp(remote.p * G, -1, 1) - remote.v) * k;     // u：右為正、v：上為正
