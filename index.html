@@ -1753,6 +1753,7 @@ function buildExtEnemy(e, id, tint) {
   const byName = {}; inst.traverse(o => { if (o.isBone) byName[o.name] = o; });
   for (const h of M.hits) { const b = byName[h.bone]; if (!b) continue; const m = new THREE.Mesh(h.geo, hitMat); m.position.copy(h.pos); m.quaternion.copy(h.quat); m.scale.setScalar(h.scl); m.userData.e = e; m.userData.head = h.head; b.add(m); e.meshes.push(m); }
   e.B = findBones(inst); e.head = e.B.head || new THREE.Object3D();
+  e.lean = rand(.18, .42); e.arm = Math.random() < .5 ? 0 : Math.random() < .5 ? 1 : 2; e.limp = Math.random() < .35 ? (Math.random() < .5 ? -1 : 1) : 0;   // 個性：前傾程度、手勢（伸手／一手垂著／兩手垂著）、跛腳
   if (M.anim) { e.mixer = new THREE.AnimationMixer(inst); e.action = e.mixer.clipAction(M.anim); e.action.time = rand(M.anim.duration); e.action.play(); }
   else {   // 記下骨頭靜止姿勢與左右邊，程式步態每格從這裡出發
     e.rest = new Map(); for (const k of ['spine', 'head', 'upL', 'legL', 'armL', 'foreL', 'upR', 'legR', 'armR', 'foreR']) if (e.B[k]) e.rest.set(e.B[k], e.B[k].quaternion.clone());
@@ -1766,26 +1767,76 @@ function aimBone(e, a, b, dir) {
   _q1.setFromUnitVectors(_v2, _v3); a.getWorldQuaternion(_q2); _q1.multiply(_q2);
   a.parent.getWorldQuaternion(_q2); a.quaternion.copy(_q2.invert().multiply(_q1)); a.updateMatrixWorld(true);
 }
-const _d = new THREE.Vector3();
+const _d = new THREE.Vector3(), _eu = new THREE.Euler(), _q4 = new THREE.Quaternion(), _Y = new THREE.Vector3(0, 1, 0);
+// 彈簧：讓頭、手、受擊反應有慣性，會晃一下才停（w：多快回彈，z：阻尼，越小越會晃）
+function spring(e, k, tgt, w, z, dt) {
+  const x = e[k] || 0, v = e[k + 'v'] || 0, nv = v + (w * w * (tgt - x) - 2 * z * w * v) * dt;
+  e[k + 'v'] = nv; return e[k] = clamp(x + nv * dt, -.9, .9);
+}
+// 在敵人自身座標裡把骨頭再多轉一點（ax 前後彎、ay 扭轉、az 左右彎），疊在現有姿勢上
+function bendBone(e, b, ax, ay, az) {
+  if (!b) return;
+  e.body.getWorldQuaternion(_q3); _q1.setFromEuler(_eu.set(ax, ay, az)); _q1.premultiply(_q3).multiply(_q4.copy(_q3).invert());
+  b.getWorldQuaternion(_q2); _q1.multiply(_q2); b.parent.getWorldQuaternion(_q2); b.quaternion.copy(_q2.invert().multiply(_q1)); b.updateMatrixWorld(true);
+}
+const lerp3 = (o, a, b, k) => o.set(a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k);
 function poseExt(e, dt, t, going, atkU) {
-  if (e.mixer) {       // 3 號：自帶走路動作，攻擊時加快並前撲
-    e.action.timeScale = going ? e.speed / e.T.speed * 1.15 : (atkU >= 0 ? 2.2 : .25);
-    e.mixer.update(dt); e.body.rotation.x = atkU >= 0 ? Math.sin(atkU * Math.PI) * .35 : 0; return;
+  const d = Math.min(dt, .033);
+  e.gw = (e.gw ?? 1) + ((going ? 1 : 0) - (e.gw ?? 1)) * Math.min(1, dt * 5);        // 走 ↔ 停 慢慢切換，不會瞬間僵住
+  const fx = spring(e, 'fx', 0, 11, .32, d), fz = spring(e, 'fz', 0, 11, .32, d);       // 受擊後仰
+  const hx = spring(e, 'hx', 0, 17, .28, d), hz = spring(e, 'hz', 0, 17, .28, d);       // 頭部抽動
+  e.twT = (e.twT ?? rand(1, 4)) - dt; if (e.twT < 0) { e.twT = rand(1.5, 5.5); e.hxv = (e.hxv || 0) + rand(-5, 5); e.hzv = (e.hzv || 0) + rand(-2.5, 2.5); }
+  const lunge = atkU >= 0 ? (atkU < .35 ? -atkU / .35 * .3 : atkU < .6 ? -.3 + (atkU - .35) / .25 * 1.1 : .8 * (1 - (atkU - .6) / .4)) : 0;   // 先往後蓄力，再往前撲
+  if (e.mixer) {       // 3 號：自帶走路動作，攻擊時加快並前撲；動作速度平滑變化，再疊上受擊後仰
+    const ts = going ? e.speed / e.T.speed * 1.15 : (atkU >= 0 ? 2.2 : .25); e.ts = (e.ts ?? ts) + (ts - (e.ts ?? ts)) * Math.min(1, dt * 6);
+    e.action.timeScale = e.ts; e.mixer.update(dt); e.body.rotation.x = Math.max(0, lunge) * .4;
+    e.root.updateMatrixWorld(true); bendBone(e, e.B.spine, fz * .9, 0, -fx * .9); bendBone(e, e.B.head, fz * .6 + hz * .5, hx * .6, -fx * .5);
+    return;
   }
-  const B = e.B; for (const [b, q] of e.rest) b.quaternion.copy(q); e.root.updateMatrixWorld(true);
-  const stride = going ? 1 : .15, s = Math.sin(t * 1.3 + e.sd);
-  aimBone(e, B.spine, B.neck, _d.set(s * .05, 1, .28 + (atkU >= 0 ? Math.sin(atkU * Math.PI) * .4 : 0)));                 // 上身前傾
-  aimBone(e, B.head, B.top, _d.set(e.side * .25 + s * .08, 1, .3));                                                       // 頭歪一邊
-  const raise = atkU >= 0 ? (atkU < .45 ? atkU / .45 * 1.2 : 1.2 - (atkU - .45) / .55 * 2) : 0;                            // 攻擊：雙手舉高再往下抓
-  for (const [sd, sg, ph] of [['L', 1, e.ph], ['R', -1, e.ph + Math.PI]]) {
-    const sw = Math.sin(ph) * stride, knee = Math.max(0, Math.cos(ph)) * .9 * stride + .12;
+  const B = e.B; for (const [b, q] of e.rest) b.quaternion.copy(q);
+  const g = e.gw, stride = .12 + .88 * g, ph = e.ph, s = Math.sin(t * 1.3 + e.sd), cp = Math.cos(ph), L = e.limp || 0;
+  // 骨盆：走路時左右扭、往支撐腳那側傾、上下起伏（跛腳的一側會多沉一下）
+  const tw = Math.sin(ph) * .13 * stride, limpDip = L ? Math.max(0, cp * L) * .05 * g : 0;
+  e.body.rotation.set(Math.max(0, lunge) * .25, tw, cp * .05 * stride + L * .05 * g);
+  e.body.position.set(cp * .03 * stride, (Math.abs(cp) * .05 - .02) * stride - limpDip, lunge * .22);
+  e.root.updateMatrixWorld(true);
+  // 上身：前傾、左右彎，肩膀反向扭轉；攻擊時先後仰再撲下去；中彈時被打得往後仰
+  aimBone(e, B.spine, B.neck, _d.set(s * .05 + cp * .07 * stride + fx * 1.1, 1, e.lean + lunge * .55 + fz * 1.1)); bendBone(e, B.spine, 0, -tw * 1.7, 0);
+  // 頭：慢半拍地跟著身體點頭，偶爾抽一下
+  _d.set(e.side * .25 + s * .08 + hx + fx * 1.6, 1, .3 - .12 * Math.cos(2 * ph + 1.1) * stride + hz + fz * 1.6).applyAxisAngle(_Y, -tw * .6); aimBone(e, B.head, B.top, _d);
+  const reach = atkU < 0 ? 0 : atkU < .3 ? atkU / .3 : atkU < .75 ? 1 : 1 - (atkU - .75) / .25;      // 攻擊時不管哪種手勢都會伸手去抓
+  const raise = atkU >= 0 ? (atkU < .4 ? atkU / .4 * 1.1 : 1.1 - (atkU - .4) / .6 * 2) : 0;
+  for (const [sd, sg, phs] of [['L', 1, ph], ['R', -1, ph + Math.PI]]) {
+    const lame = L === sg, sw = Math.sin(phs) * stride * (lame ? .6 : 1), knee = Math.max(0, Math.cos(phs)) * (lame ? .3 : .95) * stride + .12;
     aimBone(e, B['up' + sd], B['leg' + sd], _d.set(sg * .07, -1, sw * .6 + .05));
-    aimBone(e, B['leg' + sd], B['foot' + sd], _d.set(sg * .03, -1, sw * .6 - knee));
-    const lag = sd === 'L' ? e.sd : e.sd + 1.7;
-    aimBone(e, B['arm' + sd], B['fore' + sd], _d.set(sg * .2, -.15 + raise + Math.sin(t * 1.9 + lag) * .08 - sw * .1, 1));   // 雙手往前伸
-    aimBone(e, B['fore' + sd], B['hand' + sd], _d.set(sg * .05, -.25 + raise * .7, 1));
+    aimBone(e, B['leg' + sd], B['foot' + sd], _d.set(sg * .03 + (lame ? sg * .06 : 0), -1, sw * .6 - knee));      // 跛的那隻腳膝蓋不太彎、拖著走
+    const lag = sd === 'L' ? e.sd : e.sd + 1.7, bob = -.12 * Math.cos(2 * ph + .7) * stride;                         // 手慢半拍地上下晃
+    const hang = e.arm === 2 || (e.arm === 1 && sg === e.side), armSw = -Math.sin(phs) * stride * .4;
+    const reachA = [sg * .2, -.15 + raise + Math.sin(t * 1.9 + lag) * .08 - sw * .1 + bob, 1], reachF = [sg * .05, -.25 + raise * .7 + bob * .5, 1];
+    const hangA = [sg * .16, -1, armSw + .08], hangF = [sg * .04, -1, armSw * 1.3 + .3 + bob];
+    const k = hang ? reach : 1;
+    aimBone(e, B['arm' + sd], B['fore' + sd], lerp3(_d, hangA, reachA, k));
+    aimBone(e, B['fore' + sd], B['hand' + sd], lerp3(_d, hangF, reachF, k));
   }
-  e.body.position.y = Math.abs(Math.cos(e.ph)) * .035 * stride; e.body.position.z = atkU >= 0 ? Math.sin(atkU * Math.PI) * .18 : 0;
+}
+// 外部模型的死亡：先腿軟、再往前撲或往後倒，手甩出去攤在地上，落地彈一下
+function poseDeathExt(e) {
+  const u = e.deadT, f = clamp((u - .12) / .55, 0, 1);
+  let ang = f * f; if (f >= 1) ang = 1 - .07 * Math.exp(-(u - .67) * 6) * Math.abs(Math.sin((u - .67) * 13));
+  e.body.rotation.set(e.fd * ang * Math.PI / 2, 0, e.side * .14 * ang); e.body.position.set(0, ang * .12, 0);
+  e.root.updateMatrixWorld(true);
+  const B = e.B; if (!B.spine) return;
+  for (const [b, q] of e.rest) b.quaternion.copy(q);
+  const bk = clamp(u / .3, 0, 1) * (1 - ang * .5);
+  aimBone(e, B.spine, B.neck, _d.set(e.side * .15 * ang, 1, e.fd > 0 ? .45 * bk + .2 * ang : -.1 - .15 * ang));
+  aimBone(e, B.head, B.top, _d.set(e.side * .7 * ang, 1, (e.fd > 0 ? .5 : -.55) * ang + .2 * (1 - ang)));
+  for (const [sd, sg] of [['L', 1], ['R', -1]]) {
+    aimBone(e, B['up' + sd], B['leg' + sd], _d.set(sg * (.1 + .1 * ang), -1, (e.fd > 0 ? .4 : .25) * bk));
+    aimBone(e, B['leg' + sd], B['foot' + sd], _d.set(sg * .05, -1, -.95 * bk + .1 * ang));
+    const fl = clamp(u / .35, 0, 1) * (1 - ang);
+    aimBone(e, B['arm' + sd], B['fore' + sd], lerp3(_d, [sg * .45, .1 + .6 * fl, .7], [sg * 1, .1 + (sg === e.side ? .5 : -.1), e.fd * -.2], ang));
+    aimBone(e, B['fore' + sd], B['hand' + sd], _d.set(sg * .5 * ang + sg * .1, .2 * ang - .3 * (1 - ang), .5 - .4 * ang));
+  }
 }
 
 /* ───────────────────────── 怪物 ───────────────────────── */
@@ -1875,6 +1926,8 @@ function killEnemy(e, headshot, dir) {
   e.dead = true; e.deadT = 0; e.eyeMat.color.multiplyScalar(.12);
   for (const m of e.meshes) { const i = rayTargets.indexOf(m); if (i >= 0) rayTargets.splice(i, 1); }
   e.kx = dir.x * 2.2; e.kz = dir.z * 2.2;
+  e.fd = e.ext && !headshot && Math.random() < .4 ? 1 : -1;      // 倒地方向：爆頭一定往後倒，其他有機會往前撲
+  if (e.ext) { if (e.mixer) e.mixer.stopAllAction(); if (!e.rest) { e.rest = new Map(); for (const k of ['spine', 'head', 'upL', 'legL', 'armL', 'foreL', 'upR', 'legR', 'armR', 'foreR']) if (e.B[k]) e.rest.set(e.B[k], e.B[k].quaternion.clone()); } }
   comboN = comboT > 0 ? comboN + 1 : 1; comboT = 4; const mul = 1 + Math.min(comboN - 1, 8) * .25;
   score += Math.round((e.T.score + (headshot ? 50 : 0)) * mul * (MODES[gameMode].mul || 1)); kills++; sfx.die();
   $('combo').textContent = comboN > 1 ? `連殺 ×${mul}` : '';
@@ -1901,10 +1954,12 @@ function updateEnemies(dt, t) {
     const e = enemies[i];
     if (e.flash > 0) { e.flash = Math.max(0, e.flash - dt * 6); for (const m of e.mats) m.emissive.setRGB(e.flash * .22, e.flash * .03, e.flash * .02); }
     if (e.dead) {
-      e.deadT += dt; const k = Math.min(1, e.deadT / .5);
-      e.body.rotation.x = -k * k * Math.PI / 2; e.body.position.y = k * .11; const q = Math.min(1, dt * 5);
-      if (!e.ext) e.head.rotation.y += (e.side * .5 - e.head.rotation.y) * q;      // 直挺挺地倒下，手還舉著
-      else e.body.position.z = 0;
+      e.deadT += dt;
+      if (e.ext) { if (e.deadT < 1.6) poseDeathExt(e); }
+      else if (e.deadT < 1.6) {      // 清朝殭屍：直挺挺地倒下，手還舉著，落地彈一下
+        const f = Math.min(1, e.deadT / .5); let k = f * f; if (f >= 1) k = 1 - .06 * Math.exp(-(e.deadT - .5) * 7) * Math.abs(Math.sin((e.deadT - .5) * 14));
+        e.body.rotation.x = e.fd * k * Math.PI / 2; e.body.rotation.z = 0; e.body.position.y = k * .11; e.head.rotation.y += (e.side * .5 - e.head.rotation.y) * Math.min(1, dt * 5);
+      }
       e.x += e.kx * dt; e.z += e.kz * dt; e.kx *= Math.exp(-dt * 5); e.kz *= Math.exp(-dt * 5);
       if (e.deadT > 5) e.root.position.y -= dt * .25;
       e.root.position.x = e.x; e.root.position.z = e.z;
@@ -1988,10 +2043,16 @@ function updateEnemies(dt, t) {
     if (e.T.hide) { e.revT = Math.max(0, (e.revT || 0) - dt); const vis = dist < 4 || e.revT > 0 || e.flash > 0; e.op += ((vis ? 1 : .05) - e.op) * Math.min(1, dt * (vis ? 8 : 2)); e.mat.opacity = e.op; e.mat.transparent = e.op < .99; }
     const ph0 = e.ph, going = !(inRange || hold); e.ph += dt * e.T.hop * Math.PI * (going ? (e.stun > 0 ? .3 : 1) : 0);
     if (Math.floor(e.ph / Math.PI) !== Math.floor(ph0 / Math.PI) && dist < 12 && state === 'play') sfx.hop(clamp(.55 - dist * .045, .04, .5));   // 落地聲
-    e.hy += ((going ? Math.abs(Math.sin(e.ph)) : 0) - e.hy) * Math.min(1, dt * 14); const s = Math.sin(t * 1.7 + e.sd);
-    e.body.position.y = e.hy * e.T.hh; e.torso.rotation.z = s * .03; e.head.rotation.z = e.side * .1 + s * .05; e.head.rotation.y = Math.sin(t * .9 + e.sd) * .14;
+    if (Math.floor(e.ph / Math.PI) !== Math.floor(ph0 / Math.PI)) e.lav = (e.lav || 0) + 2.6 * e.T.hh / .16;     // 落地的衝擊讓手往下甩
+    const u = (e.ph / Math.PI) % 1, air = u > .12 && u < .88 ? Math.sin((u - .12) / .76 * Math.PI) : 0, dip = going ? Math.sin(clamp((u > .5 ? u - .88 : u + .12) / .24, 0, 1) * Math.PI) : 0;
+    e.hy += ((going ? air : 0) - e.hy) * Math.min(1, dt * 18); e.dp = (e.dp || 0) + (dip - (e.dp || 0)) * Math.min(1, dt * 18); const s = Math.sin(t * 1.7 + e.sd), dd = Math.min(dt, .033);
+    const la = spring(e, 'la', 0, 13, .3, dd), fx = spring(e, 'fx', 0, 11, .32, dd), fz = spring(e, 'fz', 0, 11, .32, dd), hx = spring(e, 'hx', 0, 17, .28, dd), hz = spring(e, 'hz', 0, 17, .28, dd);
+    e.body.position.y = e.hy * e.T.hh - e.dp * .045;
+    const bend = e.dp * .32; e.legL.rotation.x = e.legR.rotation.x = -bend; e.shinL.rotation.x = e.shinR.rotation.x = bend * 2;     // 蹲下蓄力、落地緩衝
+    e.torso.rotation.x = e.T.lean + e.dp * .1 + la * .06 + fz * .5; e.torso.rotation.z = s * .03 - fx * .5;
+    e.head.rotation.x = -e.T.lean * .8 - la * .08 + hz * .8 + fz * .4; e.head.rotation.z = e.side * .1 + s * .05 - hx * .8; e.head.rotation.y = Math.sin(t * .9 + e.sd) * .14;
     if (e.fu) e.fu.rotation.x = -.12 - e.hy * .5 + s * .06;
-    let reach = -1.5 + e.hy * .1;
+    let reach = -1.5 + e.hy * .1 + la * .25;
     if (inRange) {
       e.atk += dt;
       if (e.atk > 0) reach += Math.sin(Math.min(1, e.atk / .45) * Math.PI) * .8 - .35 * Math.sin(Math.min(1, e.atk / .2) * Math.PI);     // 先抬手再往下抓
@@ -2031,11 +2092,17 @@ function reload() {
   const w = cur; if (state !== 'play' || w.kind || reloadT > 0 || switchT > 0 || w.ammo >= w.mag) return;
   reloadT = reloadDur = w.reload / perk.reload; rStage = 0;
 }
+function flinch(e, dir, amt, head) {      // 中彈後仰：把子彈方向換到敵人自己的座標，推一下彈簧
+  const c = Math.cos(e.rot), sn = Math.sin(e.rot), lx = dir.x * c - dir.z * sn, lz = dir.x * sn + dir.z * c, k = amt * 1.2 / e.T.scale;
+  e.fxv = (e.fxv || 0) + lx * k; e.fzv = (e.fzv || 0) + lz * k;
+  if (head) { e.hxv = (e.hxv || 0) + lx * k * 1.8; e.hzv = (e.hzv || 0) + lz * k * 1.8; }
+}
 function hitEnemy(e, h, w) {
   const p = h.point, head = h.object.userData.head, n = Math.ceil((head ? 26 : 14) / Math.sqrt(w.pellets));
   const fo = w.fo ? 1 - (1 - w.fo[2]) * clamp((h.distance - w.fo[0]) / (w.fo[1] - w.fo[0]), 0, 1) : 1;      // 距離衰減
   e.hp -= w.dmg * fo * perk.dmg * (head ? perk.head : 1); e.flash = 1; e.revT = 2.5; e.stun = Math.max(e.stun, .16);
   const kb = w.knock * (head ? 1.4 : 1) / e.T.scale / Math.sqrt(w.pellets); e.kx += vDir.x * kb; e.kz += vDir.z * kb;
+  flinch(e, vDir, clamp(w.dmg * fo, .4, 5) * (head ? 1.4 : 1) / Math.sqrt(w.pellets), head);
   for (let i = 0; i < n; i++) blood.emit(p.x, p.y, p.z, -vDir.x * rand(0, 2.5) + rand(-1.6, 1.6), rand(-.5, 3), -vDir.z * rand(0, 2.5) + rand(-1.6, 1.6), rand(.5, 1.6), rand(.02, .05), rand(.04, .08), .002, .002, 9.8);
   for (let i = 0; i < n / 3; i++) blood.emit(p.x, p.y, p.z, vDir.x * rand(2, 5) + rand(-.6, .6), rand(0, 1.6), vDir.z * rand(2, 5) + rand(-.6, .6), rand(.6, 1.4), rand(.02, .045), .06, .002, .002, 9.8);
   if (e.hp <= 0) killEnemy(e, head, vDir);
